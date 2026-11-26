@@ -6,15 +6,26 @@ import {
   RustQuery,
 } from "./messages.ts";
 import init, { SqliteEngine } from "./sync_sqlite/sync_sqlite.js";
+import { encodeJson, reviveBlobs } from "./blob.ts";
+
+/** Mutator payloads are stored as JSON, blobs tagged: give them back as `Uint8Array`. */
+const reviveArgs = <T extends { args: unknown }>(mutations: T[]): T[] => {
+  for (const mutation of mutations) {
+    mutation.args = reviveBlobs(mutation.args);
+  }
+  return mutations;
+};
 
 const makeHandlers = (engine: SqliteEngine): RpcHandlers => ({
   startMutate: () => engine.start_mutate(),
   endMutate: ({ name, args: payload }) =>
-    engine.end_mutate(name, JSON.stringify(payload)),
+    engine.end_mutate(name, encodeJson(payload)),
   beginPull: () => engine.begin_pull(),
   endRebase: () => engine.end_rebasing(),
-  startRebase: ({ request, response }) =>
-    engine.start_rebasing(request, response),
+  startRebase: ({ request, response }) => {
+    const mutations = engine.start_rebasing(request, response);
+    return mutations && reviveArgs(mutations);
+  },
   syncState: () => {
     const { is_bootstrapping, progress } = engine.sync_state();
     return progress
@@ -47,7 +58,11 @@ const makeHandlers = (engine: SqliteEngine): RpcHandlers => ({
   close: () => engine.free(),
   listDatabases: () => engine.list_databases(),
   deleteDatabases: (databases) => engine.delete_databases(databases),
-  pushRequest: () => engine.push_request(),
+  pushRequest: () => {
+    const request = engine.push_request();
+    reviveArgs(request.mutations);
+    return request;
+  },
   rekey: (key) => engine.rekey(key),
 });
 

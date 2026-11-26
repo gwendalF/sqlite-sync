@@ -3,25 +3,38 @@ use std::{collections::BTreeMap, pin::Pin, ptr::NonNull};
 use rusqlite::{
     params,
     session::{invert_strm, ConflictAction, ConflictType, Session},
-    types::ValueRef,
 };
 use serde::{Deserialize, Serialize};
 use sqlite_wasm_rs::{vfs::VfsFilesManager, WasmOsCallback};
 use sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfgBuilder;
 use wasm_bindgen::prelude::wasm_bindgen;
 
+use crate::value::SqlValue;
 use crate::WasmError::Sql;
+
+mod value;
 
 pub enum WasmError {
     Sql(String),
     Serde(String),
     Other(String),
+    /// The OPFS files of the database are held by another context (the worker
+    /// of a page just left, typically). Thrown to JS as an Error named
+    /// `DatabaseLockedError`.
+    DatabaseLocked(String),
+    /// The database is encrypted and the key is missing or invalid. Thrown to
+    /// JS as an Error named `KeyMismatchError`.
+    KeyMismatch(String),
 }
 
 impl std::fmt::Display for WasmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WasmError::Sql(s) | WasmError::Serde(s) | WasmError::Other(s) => f.write_str(s),
+            WasmError::Sql(s)
+            | WasmError::Serde(s)
+            | WasmError::Other(s)
+            | WasmError::DatabaseLocked(s)
+            | WasmError::KeyMismatch(s) => f.write_str(s),
         }
     }
 }
@@ -32,8 +45,17 @@ impl From<WasmError> for wasm_bindgen::JsValue {
             WasmError::Sql(s) => wasm_bindgen::JsValue::from_str(&s),
             WasmError::Other(s) => wasm_bindgen::JsValue::from_str(&s),
             WasmError::Serde(s) => wasm_bindgen::JsValue::from_str(&s),
+            WasmError::DatabaseLocked(s) => named_error("DatabaseLockedError", &s),
+            WasmError::KeyMismatch(s) => named_error("KeyMismatchError", &s),
         }
     }
+}
+
+/// A JS Error named after the class of src/errors.ts the worker turns it into
+fn named_error(name: &str, message: &str) -> wasm_bindgen::JsValue {
+    let error = js_sys::Error::new(message);
+    error.set_name(name);
+    error.into()
 }
 
 impl From<rusqlite::Error> for WasmError {
@@ -44,7 +66,19 @@ impl From<rusqlite::Error> for WasmError {
 
 impl From<sqlite_wasm_vfs::sahpool::OpfsSAHError> for WasmError {
     fn from(value: sqlite_wasm_vfs::sahpool::OpfsSAHError) -> Self {
-        WasmError::Sql(value.to_string())
+        use wasm_bindgen::JsCast;
+        // OPFS refuses an access handle on a file another context has open
+        let locked = match &value {
+            sqlite_wasm_vfs::sahpool::OpfsSAHError::Opfs { value, .. } => value
+                .dyn_ref::<web_sys::DomException>()
+                .is_some_and(|e| e.name() == "NoModificationAllowedError"),
+            _ => false,
+        };
+        if locked {
+            WasmError::DatabaseLocked(value.to_string())
+        } else {
+            WasmError::Sql(value.to_string())
+        }
     }
 }
 
@@ -91,6 +125,8 @@ macro_rules! console_log {
     ($($t:tt)*) => (log(&format_args!($($t)*).to_string()))
 }
 
+/// Bound parameters per statement: SQLITE_MAX_VARIABLE_NUMBER (32766 since SQLite 3.32)
+const MAX_PARAMS: usize = 32766;
 const ENCRYPTED_VFS: &str = "multipleciphers-opfs-sahpool";
 
 /// OPFS directory holding one SAH pool per database.
@@ -116,7 +152,7 @@ fn check_readable(conn: &rusqlite::Connection) -> Result<()> {
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.code == rusqlite::ErrorCode::NotADatabase =>
         {
-            Err(WasmError::Other(String::from(
+            Err(WasmError::KeyMismatch(String::from(
                 "cannot read database: it is encrypted and the key is missing or invalid",
             )))
         }
@@ -127,7 +163,7 @@ fn check_readable(conn: &rusqlite::Connection) -> Result<()> {
 #[derive(Deserialize, Debug)]
 pub struct SqlQuery {
     pub sql: String,
-    pub params: Vec<serde_json::Value>,
+    pub params: Vec<SqlValue>,
     pub is_readonly: bool,
 }
 
@@ -154,9 +190,51 @@ const BOOTSTRAPPING: &str = "bootstrapping";
 const SYNCED_TABLES: &str = "synced_tables";
 
 #[derive(Serialize)]
-pub struct SqlOutput {
-    rows: Vec<serde_json::Value>,
+pub struct SqlOutput<'a> {
+    rows: SqlRows<'a>,
     is_readonly: bool,
+}
+
+/// A row of a result: the value itself when the statement has one column, else an
+/// object keyed by column name.
+pub enum SqlRow {
+    Single(SqlValue),
+    Columns(Vec<SqlValue>),
+}
+
+/// Serializes the rows of one statement, sharing its column names.
+struct SqlRows<'a> {
+    columns: &'a [String],
+    rows: Vec<SqlRow>,
+}
+
+impl Serialize for SqlRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        struct Row<'a>(&'a [String], &'a SqlRow);
+        impl Serialize for Row<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                match self.1 {
+                    SqlRow::Single(value) => value.serialize(serializer),
+                    SqlRow::Columns(values) => {
+                        let mut map = serializer.serialize_map(Some(values.len()))?;
+                        for (column, value) in self.0.iter().zip(values) {
+                            map.serialize_entry(column, value)?;
+                        }
+                        map.end()
+                    }
+                }
+            }
+        }
+        let mut seq = serializer.serialize_seq(Some(self.rows.len()))?;
+        for row in &self.rows {
+            seq.serialize_element(&Row(self.columns, row))?;
+        }
+        seq.end()
+    }
 }
 
 #[derive(Serialize)]
@@ -222,7 +300,7 @@ pub struct TableMutation {
     op: MutationOp,
     table: String,
     pks: Vec<String>,
-    records: Vec<BTreeMap<String, serde_json::Value>>,
+    records: Vec<BTreeMap<String, SqlValue>>,
 }
 
 #[derive(Clone, Debug)]
@@ -388,27 +466,24 @@ impl SqliteEngine {
         let cols: Vec<_> = stmt.column_names().map(|c| c.to_string()).collect();
 
         let rows: Vec<_> = stmt
-            .query_map(
-                rusqlite::params_from_iter(query.params.into_iter().map(Self::to_rusqlite)),
-                |row| {
-                    let n = cols.len();
-                    if n == 1 {
-                        let val = self.rusqlite_to_serde(row, 0)?;
-                        return Ok(val);
-                    }
-
-                    let mut map = serde_json::Map::new();
-                    for (i, col) in cols.iter().enumerate() {
-                        let val = self.rusqlite_to_serde(row, i)?;
-                        map.insert(col.to_owned(), val);
-                    }
-
-                    Ok(serde_json::Value::Object(map))
-                },
-            )?
+            .query_map(rusqlite::params_from_iter(query.params), |row| {
+                if cols.len() == 1 {
+                    return Ok(SqlRow::Single(SqlValue::from_ref(row.get_ref(0)?)));
+                }
+                (0..cols.len())
+                    .map(|i| Ok(SqlValue::from_ref(row.get_ref(i)?)))
+                    .collect::<rusqlite::Result<_>>()
+                    .map(SqlRow::Columns)
+            })?
             .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?;
 
-        let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
+        let serializer = serde_wasm_bindgen::Serializer::new()
+            .serialize_maps_as_objects(true)
+            .serialize_missing_as_null(true);
+        let rows = SqlRows {
+            columns: &cols,
+            rows,
+        };
         let result = SqlOutput { rows, is_readonly }.serialize(&serializer)?;
         Ok(result.into())
     }
@@ -456,49 +531,12 @@ impl SqliteEngine {
             client_id: self.client_id.clone(),
             mutations,
         };
-        let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
+        let serializer = serde_wasm_bindgen::Serializer::new()
+            .serialize_maps_as_objects(true)
+            .serialize_missing_as_null(true);
         let js_request = request.serialize(&serializer)?;
 
         Ok(JsPushRequest { obj: js_request })
-    }
-
-    fn rusqlite_to_serde<'a>(
-        &self,
-        row: &rusqlite::Row<'a>,
-        col: usize,
-    ) -> std::result::Result<serde_json::Value, rusqlite::Error> {
-        let val = match row.get_ref(col)? {
-            ValueRef::Null => serde_json::Value::Null,
-            ValueRef::Integer(n) => serde_json::Value::from(n),
-            ValueRef::Real(f) => serde_json::Value::from(f),
-            ValueRef::Text(s) => serde_json::Value::from(String::from_utf8_lossy(s)),
-            ValueRef::Blob(b) => serde_json::Value::from(b),
-        };
-        Ok(val)
-    }
-
-    fn to_rusqlite(serde_value: serde_json::Value) -> rusqlite::types::Value {
-        match serde_value {
-            serde_json::Value::Null => rusqlite::types::Value::Null,
-            serde_json::Value::Bool(true) => rusqlite::types::Value::Integer(1),
-            serde_json::Value::Bool(false) => rusqlite::types::Value::Integer(0),
-            serde_json::Value::Number(number) => {
-                if number.is_i64() {
-                    return rusqlite::types::Value::Integer(number.as_i64().unwrap());
-                }
-
-                if number.is_u64() {
-                    return rusqlite::types::Value::Integer(number.as_u64().unwrap() as i64);
-                }
-
-                rusqlite::types::Value::Real(number.as_f64().unwrap())
-            }
-            serde_json::Value::String(s) => rusqlite::types::Value::Text(s),
-            _ => {
-                let s = serde_json::to_string(&serde_value).unwrap();
-                rusqlite::types::Value::Text(s)
-            }
-        }
     }
 
     #[wasm_bindgen]
@@ -554,7 +592,9 @@ impl SqliteEngine {
                 args: m.args,
             })
             .collect();
-        let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
+        let serializer = serde_wasm_bindgen::Serializer::new()
+            .serialize_maps_as_objects(true)
+            .serialize_missing_as_null(true);
         let response = response.serialize(&serializer).map_err(|e| RollbackErr {
             reason: e.to_string(),
             conn: &self.connection,
@@ -672,7 +712,9 @@ impl SqliteEngine {
             Some(p) => Some(serde_json::from_str(&p).map_err(|e| WasmError::Serde(e.to_string()))?),
             None => None,
         };
-        let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
+        let serializer = serde_wasm_bindgen::Serializer::new()
+            .serialize_maps_as_objects(true)
+            .serialize_missing_as_null(true);
         let state = SyncState {
             is_bootstrapping,
             progress,
@@ -914,18 +956,39 @@ impl SqliteEngine {
         for mutation in mutations {
             match mutation.op {
                 MutationOp::Upsert => {
-                    for record in mutation.records {
+                    // Consecutive records with the same columns go in one multi-row
+                    // statement. FTS5 writes a segment at the end of each statement
+                    // that wrote to it (a trigger indexing the table): one statement
+                    // per record costs one segment per record, ~10x slower.
+                    let mut records = mutation.records.into_iter().peekable();
+                    while let Some(first) = records.next() {
+                        let columns: Vec<String> = first.keys().cloned().collect();
+                        let max_rows = (MAX_PARAMS / columns.len().max(1)).max(1);
+                        let mut batch = vec![first];
+                        while batch.len() < max_rows {
+                            match records.peek() {
+                                Some(next) if next.keys().eq(columns.iter()) => {
+                                    batch.extend(records.next());
+                                }
+                                _ => break,
+                            }
+                        }
+
                         sql_string.clear();
                         Self::write_upsert(
                             &mut sql_string,
                             &mutation.table,
-                            &record,
+                            &columns,
+                            batch.len(),
                             &mutation.pks,
                         );
-
+                        // the rows of a page share a few statements: full batches and
+                        // the last one
                         let mut stmt = self.connection.prepare_cached(&sql_string)?;
                         stmt.execute(rusqlite::params_from_iter(
-                            record.into_values().map(Self::to_rusqlite),
+                            batch
+                                .into_iter()
+                                .flat_map(|record| record.into_values()),
                         ))?;
                     }
                 }
@@ -940,7 +1003,7 @@ impl SqliteEngine {
                             record
                                 .into_iter()
                                 .filter(|(k, _)| pks.contains(k))
-                                .map(|(_, v)| Self::to_rusqlite(v)),
+                                .map(|(_, v)| v),
                         ))?;
                     }
                 }
@@ -961,31 +1024,38 @@ impl SqliteEngine {
         out.push('"');
     }
 
+    /// `INSERT INTO table (columns) VALUES (?, …), … ON CONFLICT (pks) DO UPDATE …`,
+    /// with `rows` rows of values, in the order of `columns`.
     fn write_upsert(
         sql: &mut String,
         table: &str,
-        record: &BTreeMap<String, serde_json::Value>,
+        columns: &[String],
+        rows: usize,
         pks: &[String],
     ) {
         sql.push_str("INSERT INTO ");
         Self::push_ident(sql, table);
 
         sql.push_str(" (");
-        for (i, col) in record.keys().enumerate() {
+        for (i, col) in columns.iter().enumerate() {
             if i > 0 {
                 sql.push_str(", ");
             }
             Self::push_ident(sql, col);
         }
 
-        sql.push_str(") VALUES (");
-        for i in 0..record.len() {
-            if i > 0 {
-                sql.push_str(", ");
+        sql.push_str(") VALUES ");
+        for row in 0..rows {
+            sql.push_str(if row > 0 { ", (" } else { "(" });
+            for i in 0..columns.len() {
+                if i > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
             }
-            sql.push('?');
+            sql.push(')');
         }
-        sql.push_str(") ON CONFLICT (");
+        sql.push_str(" ON CONFLICT (");
 
         for (i, pk) in pks.iter().enumerate() {
             if i > 0 {
@@ -996,7 +1066,7 @@ impl SqliteEngine {
         sql.push(')');
 
         let mut first = true;
-        for col in record.keys().filter(|c| !pks.contains(c)) {
+        for col in columns.iter().filter(|c| !pks.contains(c)) {
             sql.push_str(if first { " DO UPDATE SET " } else { ", " });
             first = false;
             Self::push_ident(sql, col);

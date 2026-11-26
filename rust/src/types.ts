@@ -59,12 +59,17 @@ type TableMutation = {
   op: "upsert" | "delete";
   table: string;
   pks: string[];
+  /**
+   * Full rows for upsert, key columns for delete. A blob is a `Uint8Array` (a JSON transport
+   * decodes its blobs with `decodeJson`). Any other array or object is stored as its JSON text.
+   */
   records: Record<string, unknown>[];
 };
 
 type LocalMutation = {
   id: number;
   name: string;
+  /** The payload of the mutator. Its blobs are `Uint8Array`: see `encodeJson` for JSON. */
   args: unknown;
 };
 

@@ -7,6 +7,7 @@ import type {
   WorkerResponse,
   RequestFor,
 } from "../messages";
+import { fromSerialized, KeyMismatchError, PlatformClosedError } from "../errors.ts";
 import { Platform } from "./platform";
 
 export type BrowserPlatformOptions = {
@@ -28,8 +29,6 @@ export type BrowserPlatformOptions = {
 };
 
 const CLOSE_TIMEOUT_MS = 2_000;
-const KEY_MISMATCH =
-  "cannot read database: it is encrypted and the key is missing or invalid";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const toHex = (bytes: Uint8Array) =>
@@ -127,7 +126,7 @@ export class BrowserPlatform implements Platform {
           const { type } = e.data;
           if (type === "leader-up") {
             if (this.failStart && e.data.keyCheck !== this.keyCheck) {
-              reject(new Error(KEY_MISMATCH));
+              reject(new KeyMismatchError());
               return;
             }
             if (this.lastLeaderId !== e.data.leaderId) {
@@ -141,7 +140,7 @@ export class BrowserPlatform implements Platform {
             if (pending && message.ok) {
               pending.resolve(message.value);
             } else if (pending && !message.ok) {
-              pending.reject(new Error(message.error.message));
+              pending.reject(fromSerialized(message.error));
             }
           }
         },
@@ -263,7 +262,7 @@ export class BrowserPlatform implements Platform {
           if (e.data.type === "ready") {
             resolve();
           } else if (e.data.type === "init-error") {
-            reject(new Error(e.data.error.message));
+            reject(fromSerialized(e.data.error));
           }
         };
         worker.onerror = (e) => reject(new Error(`worker error: ${e.message}`));
@@ -311,7 +310,7 @@ export class BrowserPlatform implements Platform {
     ...args: RpcArgs<M>
   ): Promise<RpcMethods[M]["result"]> => {
     if (this.closed) {
-      throw this.failure ?? new Error("platform closed");
+      throw this.failure ?? new PlatformClosedError();
     }
     return new Promise((resolve, reject) => {
       const id = crypto.randomUUID();
@@ -361,7 +360,7 @@ export class BrowserPlatform implements Platform {
     this.rpc.close();
 
     for (const { reject } of this.inflights.values()) {
-      reject(new Error("platform closed"));
+      reject(new PlatformClosedError());
     }
     this.inflights.clear();
   };

@@ -16,6 +16,7 @@ import {
 import { Method, RpcArgs, SyncState } from "./messages.ts";
 import { Platform } from "./platform/platform.ts";
 import type { PullRequest, PullResponse } from "./sync_sqlite/sync_sqlite.js";
+import { PlatformClosedError } from "./errors.ts";
 
 export type ReactiveHandlers<T> = {
   onChange: (data: T[]) => void;
@@ -84,7 +85,8 @@ export class SyncEngine<
       syncer,
       pullLimit,
       onSync = (result) => {
-        if (!result.ok) {
+        // a sync interrupted by close() is not a failure
+        if (!result.ok && !(result.error instanceof PlatformClosedError)) {
           console.error("syncFailed", result.error);
         }
       },
@@ -236,18 +238,26 @@ export class SyncEngine<
       }
     };
 
+    let ready = false;
     const listener: Listener = {
-      tables: new Set(),
-      onChange: () => void refresh(),
+      tables: new Set(await this.tablesOf(query.sql)),
+      onChange: () => {
+        if (ready) void refresh();
+      },
     };
+    this.listeners.add(listener);
 
-    const data = await this.platform.lock(async () => {
-      const tables = await this.tablesOf(query.sql);
-      const rows = await read();
-      listener.tables = new Set(tables);
-      this.listeners.add(listener);
-      return rows;
-    });
+    let data: T[];
+    try {
+      data = await this.platform.lock(async () => {
+        const rows = await read();
+        ready = true;
+        return rows;
+      });
+    } catch (e) {
+      this.listeners.delete(listener);
+      throw e;
+    }
 
     return {
       data,
@@ -367,7 +377,11 @@ export class SyncEngine<
     }
 
     const page = this.lastPage;
-    if (page && request.cursor === page.cursor && response.version !== page.version) {
+    if (
+      page &&
+      request.cursor === page.cursor &&
+      response.version !== page.version
+    ) {
       throw new ProtocolError(
         `the server answered version ${JSON.stringify(response.version)} to a page of a pull ` +
           `that answered ${JSON.stringify(page.version)}: every page, the last one included, ` +

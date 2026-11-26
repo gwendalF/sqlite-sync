@@ -1,5 +1,6 @@
 import { describe, expect, it as itBase, vi } from "vitest";
 import { BrowserPlatform, type BrowserPlatformOptions } from "./browser";
+import { DatabaseLockedError, PlatformClosedError, SyncEngine, defineMutators, type PullResponse } from "../index";
 import type { Platform } from "./platform";
 
 const uid = () => crypto.randomUUID();
@@ -53,6 +54,23 @@ describe("call", () => {
     await sql(p, "CREATE TABLE t (x)", [], false);
     const data = await p.call("export", undefined);
     expect(new TextDecoder().decode(data.slice(0, 15))).toBe("SQLite format 3");
+  });
+});
+
+describe("blobs", () => {
+  it("cross the worker and the channel between tabs as Uint8Array", async ({ open }) => {
+    const ns = uid();
+    const leader = await open(ns);
+    const follower = await open(ns);
+    const data = new Uint8Array([0, 1, 254, 255]);
+    await sql(leader, "CREATE TABLE f (id INTEGER PRIMARY KEY, data BLOB)", [], false);
+    await sql(follower, "INSERT INTO f VALUES (1, ?)", [data], false);
+
+    for (const tab of [leader, follower]) {
+      const { rows } = await sql(tab, "SELECT data, typeof(data) AS t FROM f");
+      expect(rows).toEqual([{ data, t: "blob" }]);
+      expect((rows[0] as { data: unknown }).data).toBeInstanceOf(Uint8Array);
+    }
   });
 });
 
@@ -255,5 +273,78 @@ describe("open and close", () => {
     await p.close();
     await expect(p.close()).resolves.toBeUndefined();
     await expect(sql(p, "SELECT 1")).rejects.toThrow(/closed/);
+  });
+});
+
+/**
+ * A worker holding the OPFS files of a database, as the worker of a page
+ * being unloaded still does for a moment. `release()` lets go of them.
+ */
+async function holdFiles(dbName: string) {
+  const code = `
+    let handles = [];
+    onmessage = async ({ data }) => {
+      if (data.hold) {
+        const root = await navigator.storage.getDirectory();
+        const pool = await (await root.getDirectoryHandle("sync-sqlite")).getDirectoryHandle(data.hold);
+        const files = await pool.getDirectoryHandle(".opaque");
+        for await (const file of files.values()) handles.push(await file.createSyncAccessHandle());
+      } else {
+        handles.forEach((h) => h.close());
+      }
+      postMessage("done");
+    };`;
+  const holder = new Worker(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+  const send = (message: object) =>
+    new Promise((done) => {
+      holder.onmessage = done;
+      holder.postMessage(message);
+    });
+  await send({ hold: dbName });
+  return {
+    release: async () => {
+      await send({ release: true });
+      holder.terminate();
+    },
+  };
+}
+
+describe("known errors", () => {
+  it("start rejects with a DatabaseLockedError while another context holds the files, and can be retried", async ({
+    open,
+  }) => {
+    const ns = uid();
+    const dbName = `${ns}.db`;
+    await (await open(ns, { dbName })).close();
+    const holder = await holdFiles(dbName);
+
+    const locked = new BrowserPlatform({ dbName, namespace: ns, worker });
+    await expect(locked.start()).rejects.toBeInstanceOf(DatabaseLockedError);
+    await locked.close();
+
+    await holder.release();
+    const retried = await open(ns, { dbName });
+    expect((await sql(retried, "SELECT 1")).rows).toEqual([1]);
+  });
+
+  it("a sync interrupted by close rejects with a PlatformClosedError, without logging it", async ({
+    open,
+  }) => {
+    const platform = await open(uid());
+    let answer: ((response: PullResponse) => void) | undefined;
+    const engine = await SyncEngine.create(platform, {
+      mutators: defineMutators({}),
+      autoSync: false,
+      syncer: { push: async () => {}, pull: () => new Promise((resolve) => (answer = resolve)) },
+    });
+    const logged = vi.spyOn(console, "error");
+
+    const syncing = engine.sync();
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    await platform.close();
+    answer!({ type: "changes", version: "v1", last_mutation_id: 0, mutations: [] });
+
+    await expect(syncing).rejects.toBeInstanceOf(PlatformClosedError);
+    expect(logged).not.toHaveBeenCalled();
   });
 });

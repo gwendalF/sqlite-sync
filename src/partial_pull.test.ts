@@ -797,6 +797,21 @@ describe("priority", () => {
     });
   });
 
+  it("asks first for the table of a query being mounted, before its first result", async ({
+    expect,
+    hub,
+    server,
+  }) => {
+    const { syncer } = connect(server);
+    const engine = await buildEngine(hub, { syncer, pullLimit: 4 });
+
+    const mounting = engine.reactiveQuery(sql`SELECT * FROM entries`, { onChange: () => {} });
+    await engine.sync();
+    await mounting;
+
+    expect(server.pulls[0].priority).toEqual(["entries"]);
+  });
+
   it("loses and repeats no row when the mounted queries change during the bootstrap", async ({
     expect,
     hub,

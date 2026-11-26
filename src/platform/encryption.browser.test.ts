@@ -1,6 +1,7 @@
 import { describe, expect, it as itBase, vi } from "vitest";
 import { BrowserPlatform, type BrowserPlatformOptions } from "./browser";
 import type { Platform } from "./platform";
+import { KeyMismatchError } from "../index";
 
 const uid = () => crypto.randomUUID();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -288,5 +289,21 @@ describe("several tabs", () => {
     await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
     expect(onError.mock.calls[0][0].message).toMatch(/encrypted/);
     await expect(query(follower, "SELECT 1")).rejects.toThrow(/encrypted/);
+  });
+});
+
+describe("known errors", () => {
+  it("a wrong key rejects with a KeyMismatchError, opening the database or joining the tab that opened it", async ({
+    tab,
+  }) => {
+    const dbName = `${uid()}.db`;
+    await (await tab(dbName, { encryptionKey: "k1" })).close();
+
+    // this tab opens the database itself
+    await expect(tab(dbName, { encryptionKey: "wrong" })).rejects.toBeInstanceOf(KeyMismatchError);
+
+    // this tab joins the leader, which opened it with the right key
+    await tab(dbName, { encryptionKey: "k1" });
+    await expect(tab(dbName, { encryptionKey: "wrong" })).rejects.toBeInstanceOf(KeyMismatchError);
   });
 });

@@ -51,7 +51,9 @@ Requires a browser with OPFS, Web Locks (`navigator.locks`) and `BroadcastChanne
 import {
   BrowserPlatform,
   SyncEngine,
+  decodeJson,
   defineMutators,
+  encodeJson,
   sql,
   type DBHandle,
   type Syncer,
@@ -60,14 +62,15 @@ import {
 // 1. How the client talks to your server
 const syncer: Syncer = {
   async push(request) {
-    await fetch("/api/push", { method: "POST", body: JSON.stringify(request) });
+    // encodeJson / decodeJson: JSON that carries blobs (see Blobs)
+    await fetch("/api/push", { method: "POST", body: encodeJson(request) });
   },
   async pull(request) {
     const res = await fetch("/api/pull", {
       method: "POST",
-      body: JSON.stringify(request),
+      body: encodeJson(request),
     });
-    return res.json();
+    return decodeJson(await res.text());
   },
 };
 
@@ -171,7 +174,7 @@ Instance methods:
 A mutator is `async (db: DBHandle, payload) => void`, where `db.sql(query)` runs any SQL statement.
 Annotate `db` as `DBHandle`: it is not inferred, because the payload type is checked instead. Payloads
 are stored and sent to the server as JSON, so their type must be JSON-safe (checked at compile
-time). For other types, give a deserializer:
+time); `Uint8Array` is allowed too (see [Blobs](#blobs)). For other types, give a deserializer:
 
 ```ts
 defineMutators({
@@ -222,6 +225,40 @@ sql`SELECT * FROM todos WHERE id = ${id}`;
 ```
 
 Interpolated values are always bound parameters, never concatenated into the SQL.
+
+Values read back: `NULL` → `null`, `INTEGER` / `REAL` → `number`, `TEXT` → `string`,
+`BLOB` → `Uint8Array`. A query with a single column gives the values themselves, not objects.
+
+### Blobs
+
+A `Uint8Array` (or an `ArrayBuffer`) bound as a parameter is stored as a `BLOB`, and a `BLOB`
+column is read back as a `Uint8Array`:
+
+```ts
+const mutators = defineMutators({
+  setAvatar: async (db: DBHandle, p: { userId: string; png: Uint8Array }) => {
+    await db.sql(sql`UPDATE users SET avatar = ${p.png} WHERE id = ${p.userId}`);
+  },
+});
+
+await engine.mutate.setAvatar({ userId, png: new Uint8Array(await file.arrayBuffer()) });
+const { rows } = await engine.sql<Uint8Array>(sql`SELECT avatar FROM users WHERE id = ${userId}`);
+```
+
+Blobs are synced inline, with the rows and the mutations: they suit small files (thumbnails,
+avatars, keys, signatures, up to about 1 MB each). Keep large files (photos, videos, PDFs) out of
+the database: store them on your side (object storage…) and only sync their URL or hash.
+
+- **Push**: the blobs of a mutation's payload are `Uint8Array` in `PushRequest.mutations[].args`.
+- **Pull**: a cell of `TableMutation.records` is a blob when it is a `Uint8Array`. Any other
+  array or object is stored as its JSON text.
+
+JSON has no binary type: `encodeJson` / `decodeJson` (exported) are `JSON.stringify` /
+`JSON.parse` writing each `Uint8Array` as `{ "$blob": "<base64>" }` and reading it back. A
+`Syncer` speaking JSON decodes its pull responses with `decodeJson`: the engine itself does not
+know the tag, and stores an undecoded `{ "$blob": … }` as JSON text. With a binary transport
+(CBOR, MessagePack), send the `Uint8Array` as is. A payload holding an object
+that is exactly `{ "$blob": <string> }` comes back as a `Uint8Array` on replay.
 
 ## Server protocol
 

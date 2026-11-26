@@ -71,6 +71,20 @@ missing row is a no-op: receiving a row twice is harmless.
 mounted query first). It is only sent on the first pull of a bootstrap (`version: null`) and
 with a cursor.
 
+### Blobs
+
+The client stores a cell of a row as a `BLOB` when the `Syncer` hands it a `Uint8Array`. With a
+binary transport (CBOR, MessagePack), send the bytes as is. In JSON, send the object
+`{ "$blob": "<standard base64>" }`, which `decodeJson` turns into a `Uint8Array` on the client.
+The engine itself does not know this form: a response that is not decoded with `decodeJson`
+stores it as JSON text, like any other object or array. Mutations pushed with a JSON `Syncer`
+using `encodeJson` carry their blobs in the same form: decode them before running the mutator on
+the server.
+
+PostgreSQL, for a `bytea` column: `jsonb_build_object('$blob', encode(avatar, 'base64'))`. The
+line breaks `encode` puts every 76 characters are ignored by `decodeJson`. Blobs are inline, so
+count their size when you cap a page.
+
 ## What a version means
 
 **The version the server sends means "you have everything that happened before this point",

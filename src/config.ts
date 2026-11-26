@@ -27,8 +27,11 @@ type PayloadArgs<C> = C extends { fn: infer F }
     : never;
 
 type JSONPrimitive = string | number | boolean | null;
+/** What a mutator payload may hold: JSON, plus `Uint8Array` for blobs. */
 type JsonSafe<T> = T extends JSONPrimitive
   ? T
+  : T extends Uint8Array
+    ? T
   : T extends Function
     ? never
     : T extends readonly (infer U)[]
@@ -103,7 +106,7 @@ export type Migration = {
   run: (db: MigrationHandle) => Promise<void>;
 };
 
-export { Syncer, Query };
+export type { Syncer, Query };
 
 export const defineMutators = <M extends MutatorsConfig>(
   mutators: ValidatedConfig<M>["mutators"],

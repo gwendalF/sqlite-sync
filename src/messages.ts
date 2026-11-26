@@ -6,7 +6,13 @@ import type {
   SyncState as RustSyncState,
 } from "./sync_sqlite/sync_sqlite.js";
 
-export type ErrorCode = "INITIALISATION_NOT_DONE" | "RUNTIME_ERROR";
+export type ErrorCode =
+  | "INITIALISATION_NOT_DONE"
+  | "RUNTIME_ERROR"
+  /** the OPFS files are held by another context: see DatabaseLockedError */
+  | "DATABASE_LOCKED"
+  /** encrypted, and the key is missing or invalid: see KeyMismatchError */
+  | "KEY_MISMATCH";
 
 export type Query = {
   sql: string;

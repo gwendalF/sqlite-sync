@@ -1,4 +1,6 @@
 export { SyncEngine, ProtocolError, sql } from "./sync_engine.ts";
+export { encodeJson, decodeJson } from "./blob.ts";
+export { DatabaseLockedError, KeyMismatchError, PlatformClosedError } from "./errors.ts";
 export type {
   Config,
   PublicMutators,

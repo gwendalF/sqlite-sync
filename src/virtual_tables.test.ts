@@ -379,3 +379,71 @@ describe("R*Tree index kept in sync by triggers", () => {
     }
   });
 });
+
+describe("applying a page", () => {
+  /**
+   * FTS5 buffers the terms of a transaction and writes them as a new segment
+   * when the statement that wrote them ends: one statement per record writes
+   * one segment per record (measured: 10x slower inserts). Automatic merges
+   * are disabled so that every segment written stays visible in docs_fts_idx.
+   */
+  it("indexes a page of records in a handful of FTS segments, not one per record", async ({
+    expect,
+    hub,
+  }) => {
+    const { engine, sync } = await setup(
+      hub,
+      schema(variants[2]) +
+        `INSERT INTO docs_fts(docs_fts, rank) VALUES ('automerge', 0);
+         INSERT INTO docs_fts(docs_fts, rank) VALUES ('crisismerge', 2000);`,
+      docMutators,
+    );
+    const docs = Array.from({ length: 1000 }, (_, i) => ({ id: i + 1, title: `doc ${i + 1}`, body: "page" }));
+
+    await sync(0, upsert(...docs));
+
+    const { rows: matches } = await engine.sql<number>(sql`SELECT count(*) FROM docs_fts WHERE docs_fts MATCH 'page'`);
+    expect(matches[0]).toBe(1000);
+    const { rows: segments } = await engine.sql<number>(sql`SELECT count(*) FROM docs_fts_idx`);
+    expect(segments[0]).toBeLessThanOrEqual(10);
+  });
+
+  /**
+   * Records of one table need not share their columns (a partial record only
+   * updates what it holds). Batched in one statement, they must still mean the
+   * same as applied one by one, in order.
+   */
+  it("applies records with different columns as if one by one, in order", async ({ expect, hub }) => {
+    const { engine, sync } = await setup(
+      hub,
+      `CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, body TEXT DEFAULT 'default body');`,
+      docMutators,
+    );
+    const page = (...records: Record<string, unknown>[]): Mutation => ({ op: "upsert", table: "docs", pks: ["id"], records });
+
+    await sync(
+      0,
+      page({ id: 1, title: "t1", body: "b1" }, { id: 2, title: "t2", body: "b2" }, { id: 3, title: "t3", body: "b3" }),
+    );
+    await sync(
+      0,
+      page(
+        { id: 1, title: "t1 bis" }, // partial: keeps its body
+        { id: 2, title: "t2 bis", body: "b2 bis" },
+        { id: 4, title: "t4" }, // partial and new: the column default
+        { id: 3, title: "t3 bis", body: "b3 bis" },
+        { id: 3, title: "t3 ter" }, // same key again: the last record wins, body kept
+        { id: 5, title: "t5", body: "b5" },
+      ),
+    );
+
+    const { rows } = await engine.sql<Doc>(sql`SELECT id, title, body FROM docs ORDER BY id`);
+    expect(rows).toEqual([
+      { id: 1, title: "t1 bis", body: "b1" },
+      { id: 2, title: "t2 bis", body: "b2 bis" },
+      { id: 3, title: "t3 ter", body: "b3 bis" },
+      { id: 4, title: "t4", body: "default body" },
+      { id: 5, title: "t5", body: "b5" },
+    ]);
+  });
+});

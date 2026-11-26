@@ -1,5 +1,6 @@
 import { SqliteDB } from "./core.ts";
 import { WorkerRequest, WorkerResponse } from "./messages.ts";
+import { codeOf } from "./errors.ts";
 
 let sqlDb: SqliteDB | undefined;
 const post = (m: WorkerResponse) => self.postMessage(m);
@@ -18,7 +19,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       post({
         type: "init-error",
         error: {
-          code: "INITIALISATION_NOT_DONE",
+          code: codeOf(e) ?? "INITIALISATION_NOT_DONE",
           message: `Error during wasm init: ${e}`,
         },
       });
@@ -65,7 +66,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       ok: false,
       id,
       error: {
-        code: "RUNTIME_ERROR",
+        code: codeOf(e) ?? "RUNTIME_ERROR",
         stack: err.stack,
         message: err.message ?? `error running handler ${method} with ${args}`,
       },
