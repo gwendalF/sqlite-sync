@@ -12,6 +12,7 @@ import {
   MutatorFn,
   SyncResult,
   ValidatedConfig,
+  Seed,
 } from "./config";
 import { Method, RpcArgs, SyncState } from "./messages.ts";
 import { Platform } from "./platform/platform.ts";
@@ -27,6 +28,56 @@ type Listener = { tables: Set<string>; onChange(): void };
 
 /** Every table: sent after a reset, which empties them all. */
 type Changes = string[] | "*";
+
+/**
+ * Bytes of a seed per call to the worker, and per transaction: chunks from the
+ * network are small (fetch gives tens of KB), one call each would cost a message
+ * and a commit per chunk. An interrupted seed resumes from the last one.
+ */
+const SEED_CHUNK = 16 << 20;
+
+/** `source` regrouped in chunks of `size` bytes (the last one shorter) */
+async function* chunksOf(
+  source: AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>,
+  size: number,
+): AsyncGenerator<Uint8Array> {
+  let buffer = new Uint8Array(size);
+  let filled = 0;
+  for await (const chunk of iterate(source)) {
+    for (let offset = 0; offset < chunk.length; ) {
+      const n = Math.min(size - filled, chunk.length - offset);
+      buffer.set(chunk.subarray(offset, offset + n), filled);
+      filled += n;
+      offset += n;
+      if (filled === size) {
+        yield buffer;
+        buffer = new Uint8Array(size);
+        filled = 0;
+      }
+    }
+  }
+  if (filled > 0) yield buffer.subarray(0, filled);
+}
+
+/** A ReadableStream is not async iterable everywhere (Safari): read it */
+async function* iterate(
+  source: AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>,
+): AsyncGenerator<Uint8Array> {
+  if (!(source instanceof ReadableStream)) {
+    yield* source;
+    return;
+  }
+  const reader = source.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      yield value;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 /**
  * The server broke the pull protocol in a way that would lose data or never end.
@@ -175,12 +226,38 @@ export class SyncEngine<
     config: ValidatedConfig<M, L>,
   ) => {
     const engine = new SyncEngine<M, L>(platform, config);
+    if (config.seed) {
+      const versions = config.migrations?.map((m) => m.version) ?? [];
+      await engine.seedIfNew(config.seed, versions.length ? Math.max(...versions) : undefined);
+    } else if (await engine.call("seedInterrupted")) {
+      // half written: migrations, reads and writes would all go to garbage
+      throw new Error(
+        "a seed was interrupted: create the engine with the same `seed` to finish it",
+      );
+    }
     if (config.migrations?.length) {
       await engine.applyMigrations(config.migrations);
     }
 
     return engine;
   };
+
+  /**
+   * Under the lock: the tabs creating an engine at once seed once, the others
+   * then find the database seeded. The migrations the file does not have run
+   * after it.
+   */
+  private seedIfNew = (seed: () => Seed | Promise<Seed>, maxUserVersion: number | undefined) =>
+    this.platform.lock(async () => {
+      if (!(await this.call("seedNeeded"))) return;
+      const { after, bytes } = await seed();
+      const from = await this.call("seedBegin", { id: JSON.stringify(after), maxUserVersion });
+      for await (const chunk of chunksOf(bytes(from), SEED_CHUNK)) {
+        await this.call("seedAppend", chunk);
+      }
+      await this.call("seedFinish", after);
+      this.notify("*");
+    });
 
   /**
    * Read-only: writes go through mutators, so they run under the lock and are captured.

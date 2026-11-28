@@ -55,6 +55,24 @@ export type RpcMethods = {
   deleteDatabases: { args: string[]; result: void };
   pushRequest: { args: undefined; result: PushRequest };
   rekey: { args: string | null; result: void };
+  /** Seed: whether there is one to do (a new database, or a seed interrupted). No side effect. */
+  seedNeeded: { args: undefined; result: boolean };
+  /** Seed: an interrupted one left the database half written. No side effect. */
+  seedInterrupted: { args: undefined; result: boolean };
+  /**
+   * Seed: streams the database file `id` into this database, which must be new
+   * (no version, no cursor, no pending mutation). The byte to send next: 0, or
+   * where an interrupted seed of the same file left off. A file of a schema
+   * newer than `maxUserVersion` is refused.
+   */
+  seedBegin: { args: { id: string; maxUserVersion?: number }; result: number };
+  /** Seed: the next bytes of the file, of any length */
+  seedAppend: { args: Uint8Array; result: void };
+  /**
+   * Seed: page 1 once the whole file is there; the database is then the seed,
+   * with a new client id, and pulls from `version` or `cursor`.
+   */
+  seedFinish: { args: { version?: string; cursor?: string }; result: void };
 };
 export type Method = keyof RpcMethods;
 

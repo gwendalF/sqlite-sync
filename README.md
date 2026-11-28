@@ -145,6 +145,7 @@ const { data, unlisten } = await engine.reactiveQuery<{
 | `autoSync`      | `boolean?` (default `true`)    | Run `sync()` after each mutation.                                                              |
 | `onSync`        | `(result: SyncResult) => void` | Called after every sync with `{ ok: true }` or `{ ok: false, error }`. Logs errors by default. |
 | `pullLimit`     | `number?`                      | Maximum number of rows wanted per pull response, sent as `limit`. A hint for servers that page their responses (see [Partial pulls](#partial-pulls)). |
+| `seed`          | `() => Seed \| Promise<Seed>`  | A database file to start a new database from, instead of pulling everything (see [Seeding](#seeding)). |
 
 Instance methods:
 
@@ -374,6 +375,46 @@ Rows of different tables arrive in different pages, so a row can be there before
 references: prefer `LEFT JOIN` and a placeholder ("syncing…") in the UI. Foreign keys are only
 checked at the end of each page (`PRAGMA defer_foreign_keys`), so a strict foreign key still fails
 when its target comes in a later page.
+
+### Seeding
+
+A first pull of a large dataset applies every row: upserts, triggers, indexes, FTS. When the
+backend can build the client's database itself, a new client can start from that file instead:
+
+```ts
+const engine = await SyncEngine.create(platform, {
+  syncer,
+  mutators,
+  migrations,
+  seed: async () => {
+    const { version, url } = await (await fetch("/api/seed")).json();
+    return {
+      after: { version },
+      bytes: (from) => fetchChunks(url, from), // the file's bytes from `from` on
+    };
+  },
+});
+```
+
+- `seed` is only called when the database is new (no version, no cursor, no pending mutation), or
+  when a seed was interrupted. The tabs creating an engine at once seed once.
+- The file is a plain SQLite file of the client's schema: build it with the same migrations, so its
+  `PRAGMA user_version` is one the client knows (a newer one is refused). The migrations it does not
+  have run after it.
+- For an encrypted database, its pages must reserve the cipher's bytes: build it with
+  `SQLITE_FCNTL_RESERVE_BYTES` set to 32 (ChaCha20, the default cipher). The file is encrypted as it
+  is written. Without them the seed is refused from its first bytes. See
+  [building a seed file](https://github.com/gwendalF/sqlite-sync/blob/main/docs/backend.md#building-a-seed-file).
+- `bytes(from)` gives the file from byte `from`, as an `AsyncIterable` or a `ReadableStream` of
+  chunks of any size. How it travels (compression, protocol, CDN) is up to the app. The engine
+  takes the chunks' buffers.
+- An interrupted seed (reload, network) resumes at the next `create`, from the last 16 MB written:
+  `bytes(from)` is then called with `from > 0`. With another file (another `after`), it starts
+  over.
+  Until then the database is half written: `create` without `seed` fails on it.
+- `after` is where the pull goes on: `{ version }` (the version the file holds: an incremental pull
+  follows) or `{ cursor }` (a paged pull goes on, e.g. for tables the file leaves out).
+- The seeded database gets a client id of its own, whatever the file holds.
 
 ### A misbehaving server
 

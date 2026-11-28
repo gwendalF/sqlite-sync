@@ -466,6 +466,53 @@ A long-running transaction on the database (even idle, `idle in transaction`) ho
 pulls keep sending the same rows again. Nothing is lost, but watch for them
 (`idle_in_transaction_session_timeout`).
 
+## Building a seed file
+
+A seed (see [Seeding](../README.md#seeding)) is a plain SQLite file that the server builds and the
+client streams in as its own pages. To build one:
+
+1. Create it with the client's migrations, the same SQL in the same order, so its
+   `PRAGMA user_version` is one the client knows. Only the app's tables are needed: the client
+   makes sync-sqlite's own tables (`config`, `pending_mutations`) new on its side.
+2. Fill it with the rows of one snapshot, and read the version (or cursor) it holds in that same
+   snapshot. It is the seed's `after`. A version read before or after the rows misses rows or sends
+   them twice (see [what a version means](#what-a-version-means)).
+3. Reserve 32 bytes per page, so an encrypted client can encrypt it page by page (ChaCha20, the
+   default cipher: 16 bytes of nonce, 16 of tag). An unencrypted client takes the same file, so
+   reserve them in every case. A file without them is refused from its first bytes by an encrypted
+   client.
+
+The reserve is set on the connection, before the pages are written (`SQLITE_FCNTL_RESERVE_BYTES`).
+On an existing file, a `VACUUM` writes its pages again with it:
+
+```sh
+# a file built with any tool: add the reserve
+sqlite3 seed.db ".filectrl reserve_bytes 32" "VACUUM;"
+
+# or from the start
+sqlite3 -cmd ".filectrl reserve_bytes 32" seed.db < schema_and_data.sql
+```
+
+From code, call `sqlite3_file_control` on the connection, then write the pages, or `VACUUM`:
+
+```c
+int reserve = 32;
+sqlite3_file_control(db, "main", SQLITE_FCNTL_RESERVE_BYTES, &reserve);
+```
+
+- Rust (rusqlite): `rusqlite::ffi::sqlite3_file_control` on `conn.handle()`, in an `unsafe` block.
+- Python: the standard `sqlite3` module has no `file_control`, but `apsw` has one
+  (`Connection.file_control`). You can also run the CLI command above on the file you built.
+
+A later `VACUUM` keeps the reserve, and so does `VACUUM INTO 'seed.db'`. To export a snapshot from
+a working database that already reserves the bytes, `VACUUM INTO` gives a compact file to serve.
+
+To check a file, look at byte 20 of its header, the bytes reserved per page:
+
+```sh
+od -An -tu1 -j20 -N1 seed.db   # 32
+```
+
 ## Client side
 
 - Rows of different tables arrive in different pages: a row can be there before the row it

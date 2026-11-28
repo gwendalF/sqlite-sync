@@ -146,6 +146,75 @@ fn pool_directory(db_path: &str) -> Result<String> {
 
 /// An encrypted database opened with no key or a wrong key only fails on the
 /// first page read (SQLITE_NOTADB), so force one and report it clearly.
+/// Opens the database, encrypted with `key` when given.
+fn open_connection(db_path: &str, key: Option<&str>) -> Result<rusqlite::Connection> {
+    let conn = if db_path.contains(":memory:") {
+        if key.is_some() {
+            return Err(WasmError::Other(String::from(
+                "encryption is not supported for in-memory databases",
+            )));
+        }
+        rusqlite::Connection::open(db_path)?
+    } else {
+        // sqlite3mc only wraps the VFS that was the default when SQLite was
+        // initialised (the memory VFS). Naming "multipleciphers-<vfs>" makes
+        // sqlite3mc create the encryption shim around opfs-sahpool on open.
+        // Without a key the shim is a pass-through and the file stays plain.
+        rusqlite::Connection::open_with_flags_and_vfs(
+            db_path,
+            rusqlite::OpenFlags::default(),
+            ENCRYPTED_VFS,
+        )?
+    };
+    if let Some(key) = key {
+        // must be the very first statement on the connection
+        conn.pragma_update(None, "key", key)?;
+    }
+    check_readable(&conn)?;
+    Ok(conn)
+}
+
+/// sync-sqlite's own tables, and the client id (created the first time).
+fn init_own_tables(conn: &rusqlite::Connection) -> Result<String> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value NOT NULL);
+        CREATE TABLE IF NOT EXISTS pending_mutations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, args BLOB, changeset BLOB NOT NULL);",
+    )?;
+    match conn.query_one("SELECT value FROM config WHERE key = 'client_id'", (), |row| row.get(0)) {
+        Ok(client_id) => Ok(client_id),
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            let client_id = uuid::Uuid::now_v7().to_string();
+            conn.execute(
+                "INSERT INTO config (key, value) VALUES (?,?)",
+                params!["client_id", client_id],
+            )?;
+            Ok(client_id)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The file holding a seed in progress (its position, page 1), next to the
+/// database: the database itself is being overwritten.
+fn seed_state_path(db_path: &str) -> String {
+    format!("{db_path}-seed")
+}
+
+/// The pool names its files by their full path: with or without the leading '/'.
+fn pool_contains(pool: &sqlite_wasm_vfs::sahpool::OpfsSAHPoolUtil, name: &str) -> Result<bool> {
+    let bare = name.trim_start_matches('/');
+    Ok(pool.contains(bare)? || pool.contains(&format!("/{bare}"))?)
+}
+
+fn pool_remove(pool: &sqlite_wasm_vfs::sahpool::OpfsSAHPoolUtil, name: &str) -> Result<()> {
+    let bare = name.trim_start_matches('/');
+    for name in [bare.to_string(), format!("/{bare}")] {
+        pool.remove(&name)?;
+    }
+    Ok(())
+}
+
 fn check_readable(conn: &rusqlite::Connection) -> Result<()> {
     match conn.query_row("SELECT count(*) FROM sqlite_schema", (), |_| Ok(())) {
         Ok(()) => Ok(()),
@@ -171,13 +240,55 @@ pub struct SqlQuery {
 pub struct SqliteEngine {
     client_id: String,
     connection: Pin<Box<rusqlite::Connection>>,
+    /// To open the database again: a seed recreates it, then replaces its pages.
+    db_path: String,
+    encryption_key: Option<String>,
     pool: Option<sqlite_wasm_vfs::sahpool::OpfsSAHPoolUtil>,
     /// Version of the last complete pull, opaque. `None`: nothing pulled yet.
     version: Option<String>,
     /// Cursor of the partial pull in progress, as last committed.
     cursor: Option<String>,
     push_state: PushState,
+    /// The seed in progress, once begun in this worker.
+    seed: Option<Seed>,
 }
+
+/// A database file being streamed into the database itself.
+struct Seed {
+    /// The schema version the client knows (its last migration): a file of a
+    /// newer one is refused at its page 1.
+    max_user_version: Option<u32>,
+    /// Page 1, written last: its length is the page size.
+    page1: Option<Vec<u8>>,
+    /// Bytes of the file committed to the target (page 1 kept aside included).
+    committed: u64,
+    /// Bytes received after them, less than a page.
+    pending: Vec<u8>,
+}
+
+fn no_seed() -> WasmError {
+    WasmError::Other(String::from("no seed in progress"))
+}
+
+/// The page holding the byte at 1 GiB (SQLite's PENDING_BYTE), reserved for
+/// the file locks: never used for data, in any database larger than 1 GiB. A
+/// seed of that size has it empty, and must not write it.
+fn lock_byte_page(page_size: usize) -> i64 {
+    (0x4000_0000 / page_size) as i64 + 1
+}
+
+/// The page size of a database file, from its header (1 stands for 65536).
+fn page_size_of(header: &[u8]) -> usize {
+    match u16::from_be_bytes([header[16], header[17]]) {
+        1 => 65536,
+        size => size as usize,
+    }
+}
+
+/// Keys of `seed_state.progress`: what a seed interrupted resumes from.
+const SEED_ID: &str = "id";
+const SEED_PAGE1: &str = "page1";
+const SEED_COMMITTED: &str = "committed";
 
 /// Keys of the `config` table holding the pull state.
 const VERSION: &str = "version";
@@ -209,7 +320,10 @@ struct SqlRows<'a> {
 }
 
 impl Serialize for SqlRows<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::{SerializeMap, SerializeSeq};
         struct Row<'a>(&'a [String], &'a SqlRow);
         impl Serialize for Row<'_> {
@@ -350,63 +464,31 @@ impl SqliteEngine {
             None
         };
 
-        let conn = if in_memory {
-            if encryption_key.is_some() {
-                return Err(WasmError::Other(String::from(
-                    "encryption is not supported for in-memory databases",
-                )));
-            }
-            rusqlite::Connection::open(db_path)?
+        let conn = open_connection(db_path, encryption_key.as_deref())?;
+        // A seed interrupted: the database is half written, its own tables
+        // overwritten. Nothing reads them until the seed is resumed and finished.
+        let seeding = match &pool {
+            Some(pool) => pool_contains(pool, &seed_state_path(db_path))?,
+            None => false,
+        };
+        let (client_id, version, cursor) = if seeding {
+            (String::new(), None, None)
         } else {
-            // sqlite3mc only wraps the VFS that was the default when SQLite was
-            // initialised (the memory VFS). Naming "multipleciphers-<vfs>" makes
-            // sqlite3mc create the encryption shim around opfs-sahpool on open.
-            // Without a key the shim is a pass-through and the file stays plain.
-            rusqlite::Connection::open_with_flags_and_vfs(
-                db_path,
-                rusqlite::OpenFlags::default(),
-                ENCRYPTED_VFS,
-            )?
+            let client_id = init_own_tables(&conn)?;
+            let (version, cursor) = Self::read_pull_state(&conn)?;
+            (client_id, version, cursor)
         };
-
-        if let Some(key) = &encryption_key {
-            // must be the very first statement on the connection
-            conn.pragma_update(None, "key", key)?;
-        }
-        check_readable(&conn)?;
-
-        conn.execute_batch(
-            "
-        CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value NOT NULL);
-        CREATE TABLE IF NOT EXISTS pending_mutations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, args BLOB, changeset BLOB NOT NULL);",
-        )?;
-
-        let client_id = match conn.query_one(
-            "SELECT value FROM config WHERE key = 'client_id'",
-            (),
-            |row| row.get(0),
-        ) {
-            Ok(s) => s,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                let client_id = uuid::Uuid::now_v7().to_string();
-                conn.execute(
-                    "INSERT INTO config (key, value) VALUES (?,?)",
-                    params!["client_id", client_id],
-                )?;
-                client_id
-            }
-            err => err?,
-        };
-
-        let (version, cursor) = Self::read_pull_state(&conn)?;
 
         Ok(SqliteEngine {
             client_id,
             connection: Box::pin(conn),
+            db_path: db_path.to_string(),
+            encryption_key,
             pool,
             version,
             cursor,
             push_state: PushState::Idle,
+            seed: None,
         })
     }
 
@@ -487,6 +569,260 @@ impl SqliteEngine {
         let result = SqlOutput { rows, is_readonly }.serialize(&serializer)?;
         Ok(result.into())
     }
+
+    /// Seed: whether there is one to do: the database is new (no version, no
+    /// cursor, no pending mutation), or a seed was interrupted. No side effect.
+    #[wasm_bindgen]
+    pub fn seed_needed(&self) -> Result<bool> {
+        Ok(self.seed_interrupted()? || (self.pool.is_some() && self.is_new()?))
+    }
+
+    /// Seed: an interrupted one left the database half written: only finishing
+    /// it makes it usable. No side effect.
+    #[wasm_bindgen]
+    pub fn seed_interrupted(&self) -> Result<bool> {
+        match &self.pool {
+            Some(pool) => pool_contains(pool, &seed_state_path(&self.db_path)),
+            None => Ok(false),
+        }
+    }
+
+    /// Seed: starts, or resumes, streaming the database file `id` into this
+    /// database, which must be new. Returns the byte of the file to send next
+    /// with `seed_append`: 0, or where an interrupted seed of the same file left
+    /// off (an interrupted seed of another file starts over).
+    #[wasm_bindgen]
+    pub fn seed_begin(&mut self, id: &str, max_user_version: Option<u32>) -> Result<f64> {
+        if !self.seed_needed()? {
+            return Err(WasmError::Other(String::from(
+                "seed: the database is not new (it has synced, or has pending mutations)",
+            )));
+        }
+        if self.seed.take().is_none() {
+            self.attach_seed_state()?;
+            self.connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS seed_state.progress (key TEXT PRIMARY KEY, value NOT NULL)",
+            )?;
+        }
+        if self.seed_progress::<String>(SEED_ID)?.as_deref() != Some(id) {
+            let tx = self.connection.transaction()?;
+            tx.execute("DELETE FROM seed_state.progress", ())?;
+            tx.execute("INSERT INTO seed_state.progress (key, value) VALUES (?, ?)", (SEED_ID, id))?;
+            tx.commit()?;
+        }
+        let page1 = self.seed_progress::<Vec<u8>>(SEED_PAGE1)?;
+        let committed = self.seed_progress::<i64>(SEED_COMMITTED)?.unwrap_or(0) as u64;
+        self.seed = Some(Seed { max_user_version, page1, committed, pending: Vec::new() });
+        Ok(committed as f64)
+    }
+
+    /// Read from the database, not from this engine's copy: another tab's engine
+    /// may have pulled or mutated since this one opened.
+    fn is_new(&self) -> Result<bool> {
+        let (version, cursor) = Self::read_pull_state(&self.connection)?;
+        let pending: i64 =
+            self.connection.query_one("SELECT count(*) FROM pending_mutations", (), |row| row.get(0))?;
+        Ok(version.is_none() && cursor.is_none() && pending == 0)
+    }
+
+    fn seed_progress<T: rusqlite::types::FromSql>(&self, key: &str) -> rusqlite::Result<Option<T>> {
+        match self.connection.query_row(
+            "SELECT value FROM seed_state.progress WHERE key = ?",
+            (key,),
+            |row| row.get(0),
+        ) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Seed: the next bytes of the file, of any length. Whole pages are written
+    /// into the database in one transaction (encrypted on the way when it is);
+    /// the rest of a page waits for the next call. Page 1 is kept aside until
+    /// `seed_finish`.
+    #[wasm_bindgen]
+    pub fn seed_append(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            // never meant: a buffer detached by a transfer arrives empty
+            return Err(WasmError::Other(String::from("seed chunk: no bytes")));
+        }
+        let mut seed = self.seed.take().ok_or_else(no_seed)?;
+        let result = self.seed_write(&mut seed, bytes);
+        self.seed = Some(seed);
+        result
+    }
+
+    fn seed_write(&mut self, seed: &mut Seed, bytes: &[u8]) -> Result<()> {
+        seed.pending.extend_from_slice(bytes);
+        let first_page = seed.page1.is_none();
+        if first_page {
+            if seed.pending.len() < 100 {
+                return Ok(()); // the header is not there yet
+            }
+            let needed = self.main_reserved_bytes()?;
+            let reserved = seed.pending[20];
+            if reserved < needed {
+                seed.pending.clear();
+                return Err(WasmError::Other(format!(
+                    "seed file reserves {reserved} bytes per page, {needed} needed by the encrypted database"
+                )));
+            }
+            let user_version = u32::from_be_bytes([
+                seed.pending[60],
+                seed.pending[61],
+                seed.pending[62],
+                seed.pending[63],
+            ]);
+            if let Some(max) = seed.max_user_version.filter(|max| user_version > *max) {
+                seed.pending.clear();
+                return Err(WasmError::Other(format!(
+                    "seed file schema version {user_version} is newer than this client's ({max})"
+                )));
+            }
+            let page_size = page_size_of(&seed.pending);
+            if seed.pending.len() < page_size {
+                return Ok(());
+            }
+            self.recreate_empty(page_size)?;
+            seed.page1 = Some(seed.pending.drain(..page_size).collect());
+            seed.committed = page_size as u64;
+        }
+        let page_size = seed.page1.as_ref().map_or(0, Vec::len);
+        let whole = seed.pending.len() / page_size * page_size;
+        if whole > 0 {
+            let first_pgno = seed.committed / page_size as u64 + 1;
+            let tx = self.connection.transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO sqlite_dbpage(pgno, data, schema) VALUES (?, ?, 'main')",
+                )?;
+                let lock_page = lock_byte_page(page_size);
+                for (i, page) in seed.pending[..whole].chunks_exact(page_size).enumerate() {
+                    let pgno = first_pgno as i64 + i as i64;
+                    if pgno == lock_page {
+                        continue; // never used by SQLite: writing it corrupts the database
+                    }
+                    stmt.execute(params![pgno, page])?;
+                }
+            }
+            tx.commit()?;
+            seed.pending.drain(..whole);
+            seed.committed += whole as u64;
+        }
+        if whole > 0 || first_page {
+            // After the pages, in a transaction of its own: a crash in between
+            // leaves the position behind the pages, never ahead, and writing a
+            // page again is harmless.
+            let tx = self.connection.transaction()?;
+            let put = "INSERT INTO seed_state.progress (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value";
+            if first_page {
+                tx.execute(put, params![SEED_PAGE1, seed.page1.as_deref().unwrap_or_default()])?;
+            }
+            tx.execute(put, params![SEED_COMMITTED, seed.committed as i64])?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// The database, new, opened again empty with the seed's page size: the page
+    /// size of a database that has pages cannot change (an encrypted one not even
+    /// with VACUUM). Its client id goes with it: `seed_finish` makes another.
+    fn recreate_empty(&mut self, page_size: usize) -> Result<()> {
+        // the connection holds the files: replace it before removing the database
+        let closed = std::mem::replace(&mut self.connection, Box::pin(rusqlite::Connection::open_in_memory()?));
+        drop(closed);
+        if let Some(pool) = &self.pool {
+            pool_remove(pool, &self.db_path)?;
+        }
+        let conn = open_connection(&self.db_path, self.encryption_key.as_deref())?;
+        conn.execute_batch(&format!("PRAGMA page_size = {page_size}"))?;
+        self.connection = Box::pin(conn);
+        self.attach_seed_state()
+    }
+
+    /// The seed state file, encrypted like the database. The key is given: an
+    /// ATTACH without KEY does not take the key of a main database still empty.
+    fn attach_seed_state(&self) -> Result<()> {
+        let key = self.encryption_key.as_deref().unwrap_or("");
+        self.connection.execute(
+            "ATTACH ? AS seed_state KEY ?",
+            (seed_state_path(&self.db_path), key),
+        )?;
+        Ok(())
+    }
+
+    /// Seed: writes page 1 once every other page is there, truncates the database
+    /// to the file's size, and opens it again (the connection keeps the schema it
+    /// read before). The database is then the seed, with sync-sqlite's own tables
+    /// and a new client id.
+    ///
+    /// The pull then goes on from `version` (an incremental pull) or `cursor` (a
+    /// paged pull), what the file holds.
+    #[wasm_bindgen]
+    pub fn seed_finish(&mut self, version: Option<String>, cursor: Option<String>) -> Result<()> {
+        let seed = self.seed.take().ok_or_else(no_seed)?;
+        let Some(page1) = &seed.page1 else {
+            self.seed = Some(seed);
+            return Err(WasmError::Other(String::from("seed incomplete: no page 1")));
+        };
+        let page_size = page1.len() as u64;
+        // the database size in pages, from the header (bytes 28..32)
+        let pages = u32::from_be_bytes([page1[28], page1[29], page1[30], page1[31]]) as u64;
+        let expected = pages * page_size;
+        let received = seed.committed + seed.pending.len() as u64;
+        if received != expected {
+            self.seed = Some(seed);
+            return Err(WasmError::Other(format!(
+                "seed incomplete: {received} of {expected} bytes"
+            )));
+        }
+        let tx = self.connection.transaction()?;
+        tx.execute("INSERT INTO sqlite_dbpage(pgno, data, schema) VALUES (1, ?, 'main')", (page1,))?;
+        tx.execute(
+            "INSERT INTO sqlite_dbpage(pgno, data, schema) VALUES (?, NULL, 'main')",
+            (pages as i64 + 1,),
+        )?;
+        tx.commit()?;
+
+        // A new connection reads the new schema. sync-sqlite's own tables are
+        // made new (a file read from a client holds that client's), with where
+        // the pull goes on, then the seed state goes. A crash before it is gone
+        // finishes again: page 1 and the truncation drop what came after them.
+        let conn = open_connection(&self.db_path, self.encryption_key.as_deref())?;
+        self.connection = Box::pin(conn);
+        let tx = self.connection.transaction()?;
+        tx.execute_batch("DROP TABLE IF EXISTS config; DROP TABLE IF EXISTS pending_mutations;")?;
+        let client_id = init_own_tables(&tx)?;
+        let put = "INSERT INTO config (key, value) VALUES (?, ?)";
+        if let Some(version) = &version {
+            tx.execute(put, (VERSION, version))?;
+        }
+        if let Some(cursor) = &cursor {
+            tx.execute(put, (PULL_CURSOR, cursor))?;
+            tx.execute(put, (BOOTSTRAPPING, 1))?;
+        }
+        tx.commit()?;
+        if let Some(pool) = &self.pool {
+            pool_remove(pool, &seed_state_path(&self.db_path))?;
+        }
+        self.client_id = client_id;
+        self.version = version;
+        self.cursor = cursor;
+        Ok(())
+    }
+
+    /// The bytes the main database reserves per page: what its cipher needs (32
+    /// for ChaCha20), 0 when it is not encrypted.
+    fn main_reserved_bytes(&self) -> rusqlite::Result<u8> {
+        let header: Vec<u8> = self.connection.query_one(
+            "SELECT data FROM sqlite_dbpage('main') WHERE pgno = 1",
+            (),
+            |row| row.get(0),
+        )?;
+        Ok(header[20])
+    }
+
 
     #[wasm_bindgen]
     pub fn exec_migration(&mut self, batch: &str, user_version: u32) -> Result<()> {
@@ -986,9 +1322,7 @@ impl SqliteEngine {
                         // the last one
                         let mut stmt = self.connection.prepare_cached(&sql_string)?;
                         stmt.execute(rusqlite::params_from_iter(
-                            batch
-                                .into_iter()
-                                .flat_map(|record| record.into_values()),
+                            batch.into_iter().flat_map(|record| record.into_values()),
                         ))?;
                     }
                 }

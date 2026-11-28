@@ -64,6 +64,11 @@ const makeHandlers = (engine: SqliteEngine): RpcHandlers => ({
     return request;
   },
   rekey: (key) => engine.rekey(key),
+  seedNeeded: () => engine.seed_needed(),
+  seedInterrupted: () => engine.seed_interrupted(),
+  seedBegin: ({ id, maxUserVersion }) => engine.seed_begin(id, maxUserVersion),
+  seedAppend: (bytes) => engine.seed_append(bytes),
+  seedFinish: ({ version, cursor }) => engine.seed_finish(version, cursor),
 });
 
 export type WasmSource = Parameters<typeof init>[0];

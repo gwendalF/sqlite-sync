@@ -90,6 +90,32 @@ export type Config<
    * `limit`. Only a hint: a server that pages its responses (`cursor`) decides.
    */
   pullLimit?: number;
+  /**
+   * A database file built by the backend, to start a new database from instead
+   * of pulling everything (see Seeding). Called by `SyncEngine.create` only when
+   * the database is new, or a seed was interrupted.
+   */
+  seed?: () => Seed | Promise<Seed>;
+};
+
+/**
+ * A database file to start from: an SQLite file of the client's schema (built
+ * with the same migrations), served as it is. How it travels (compression,
+ * protocol) is up to the app: the engine takes its bytes.
+ */
+export type Seed = {
+  /**
+   * Where the pull goes on once the file is in: the version it holds (an
+   * incremental pull follows), or a cursor (a paged pull goes on, e.g. for the
+   * tables the file leaves out). Also identifies the file: an interrupted seed
+   * resumes only with the same, and starts over otherwise.
+   */
+  after: { version: string } | { cursor: string };
+  /**
+   * The file's bytes from byte `from` on: 0, or where an interrupted seed left
+   * off. Chunks of any size. Their buffers are handed over to the engine.
+   */
+  bytes: (from: number) => AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>;
 };
 
 export type SyncResult = { ok: true } | { ok: false; error: unknown };

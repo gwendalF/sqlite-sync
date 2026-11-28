@@ -7,7 +7,11 @@ import type {
   WorkerResponse,
   RequestFor,
 } from "../messages";
-import { fromSerialized, KeyMismatchError, PlatformClosedError } from "../errors.ts";
+import {
+  fromSerialized,
+  KeyMismatchError,
+  PlatformClosedError,
+} from "../errors.ts";
 import { Platform } from "./platform";
 
 export type BrowserPlatformOptions = {
@@ -49,6 +53,32 @@ const keyFingerprint = async (key?: string) => {
   return toHex(new Uint8Array(digest));
 };
 
+/**
+ * The bytes of a seed chunk in a buffer of their own, ready to transfer. A view
+ * of a larger (or shared) buffer is copied: transferring its buffer would detach
+ * all of it from the caller, cloning it would copy all of it.
+ */
+const ownBuffer = (bytes: Uint8Array) => {
+  const { buffer } = bytes;
+  if (
+    buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === buffer.byteLength
+  ) {
+    return { bytes, buffer };
+  }
+  const copy = bytes.slice();
+  return { bytes: copy, buffer: copy.buffer };
+};
+
+/**
+ * A request is generic over its method (`RequestFor<M>`): testing `method` does
+ * not narrow its `args`, this guard does.
+ */
+const isSeedChunk = (
+  message: RequestFor<Method>,
+): message is RequestFor<"seedAppend"> => message.method === "seedAppend";
+
 type Pending = {
   resolve(v: unknown): void;
   reject(e: Error): void;
@@ -60,6 +90,12 @@ export class BrowserPlatform implements Platform {
     { message: RequestFor<Method> } & Pending
   >();
   private lastLeaderId = "";
+  /**
+   * This tab's worker, while it leads: a seed chunk goes to it directly, its
+   * buffer transferred (no copy). Other requests, and every request of the other
+   * tabs, go through the rpc channel, which can only clone.
+   */
+  private worker: Worker | undefined;
   private rpc;
   private reactive;
   private release: undefined | (() => void);
@@ -166,6 +202,7 @@ export class BrowserPlatform implements Platform {
           // tabs wait for the leader-up below, then replay their requests.
           worker = await this.openWorker();
           const opened = worker;
+          this.worker = opened;
 
           const closeId = crypto.randomUUID();
           let resolveDbClosed: () => void;
@@ -222,6 +259,7 @@ export class BrowserPlatform implements Platform {
           // Leaving: stop taking requests (other tabs replay them on the next
           // leader), let already forwarded ones answer, then close the DB.
           broadcast.onmessage = null;
+          this.worker = undefined;
           opened.postMessage({
             type: "request",
             id: closeId,
@@ -230,6 +268,7 @@ export class BrowserPlatform implements Platform {
           } satisfies WorkerRequest);
           await Promise.race([dbClosed, sleep(CLOSE_TIMEOUT_MS)]);
         } finally {
+          this.worker = undefined;
           worker?.terminate();
           broadcast.close();
         }
@@ -325,8 +364,20 @@ export class BrowserPlatform implements Platform {
     });
   };
 
-  private sendRpc = <M extends Method>(message: RequestFor<M>) => {
-    this.rpc.postMessage(message);
+  private sendRpc = (message: RequestFor<Method>) => {
+    if (!isSeedChunk(message)) {
+      this.rpc.postMessage(message);
+      return;
+    }
+    // A copy of a view per send: a replay never finds it transferred. A buffer
+    // of its own is transferred as is: replayed, it is sent empty, and refused.
+    const { bytes, buffer } = ownBuffer(message.args);
+    const chunk = { ...message, args: bytes };
+    if (this.worker) {
+      this.worker.postMessage(chunk, [buffer]);
+    } else {
+      this.rpc.postMessage(chunk);
+    }
   };
 
   lock = <T>(fn: () => Promise<T>, signal?: AbortSignal) => {

@@ -15,6 +15,7 @@ export type {
   Query,
   SyncResult,
   ValidatedConfig,
+  Seed,
 } from "./config.ts";
 
 export { defineMutators } from "./config.ts";
