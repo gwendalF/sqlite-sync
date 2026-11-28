@@ -432,32 +432,6 @@ The sync keeps failing, as long as the server answers the same way. The version 
 between pages the same engine applies one after the other: not across a reload, nor when another
 tab applied the page before. None of this replaces the rules of [docs/backend.md](https://github.com/gwendalF/sqlite-sync/blob/main/docs/backend.md).
 
-## Upgrading from 0.1.2
-
-0.1.3 changed the pull protocol: `known_version` (a number) became `version` (an opaque string or
-`null`), `server_version` became `version`, and the response has a `type`. Update the server and
-the client together; an old client cannot read the new responses, so make it update (its pulls
-fail, its database is kept).
-
-Since versions are no longer numbers, the number the client stored is not reused: **the first pull
-after the upgrade sends `version: null` on a database that already holds rows**. A bootstrap only
-upserts, so a row deleted on the server since the last pull of the client stays on it, unless:
-
-- the server bootstrap also sends the deletions (an event journal replayed from its start does), or
-- a migration shipped with the upgrade empties the synced tables. The pending mutations are kept
-  and replayed on top of the bootstrap:
-
-```ts
-migrations: [
-  // ...
-  { version: 7, run: (db) => db.exec("DELETE FROM todos; DELETE FROM projects;") },
-],
-```
-
-From 0.1.1, also: since 0.1.2 `engine.sql` only reads (a write fails with `operation is not read
-only`) and takes `{ committed? }` instead of a boolean. Write through mutators, or local mutators
-for local-only tables; in tests, seed rows through the platform.
-
 ## Testing
 
 `@gwendalf/sync-sqlite/testing` provides `createTestHub()` to run the engine in Node (e.g. with Vitest) with
